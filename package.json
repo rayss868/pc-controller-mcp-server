@@ -1,6 +1,6 @@
 {
   "name": "pc-controller-mcp",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "description": "Universal MCP server untuk kontrol PC Windows — shell execution, file operations, screenshot, system info, process management, clipboard, dan lainnya.",
   "type": "module",
   "main": "dist/index.js",

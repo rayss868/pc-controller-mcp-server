@@ -9,7 +9,7 @@ import { recordToolCall } from "./state.js";
 
 const server = new McpServer({
   name: "pc-controller",
-  version: "2.7.0",
+  version: "2.8.0",
 });
 
 // Wrap server.tool so every registered tool call is recorded for

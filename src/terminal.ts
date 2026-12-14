@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "child_process";
+import { execFile, execFileSync, spawn } from "child_process";
 import * as os from "os";
 import * as crypto from "crypto";
 import * as fs from "fs";
@@ -13,11 +13,19 @@ import {
   TerminalSession,
 } from "./state.js";
 
+export type { TerminalSession } from "./state.js";
+
 const POLL_MS = 100;
 const DEFAULT_QUIET_MS = 1500;
-// Auto-kill a session that goes silent (no output AND no input) for this long.
+// Auto-kill a session that goes silent (no output AND no input) for this long,
+// but only after it has existed at least IDLE_GRACE_MS (protects long builds).
 const IDLE_KILL_MS =
   Number(process.env.PC_CONTROLLER_IDLE_KILL_MS) || 10 * 60 * 1000;
+const IDLE_GRACE_MS = IDLE_KILL_MS;
+// Cap the in-memory ring buffer so chatty sessions don't grow unbounded.
+const RAW_BUFFER_MAX = 1024 * 1024;
+const TRIM_TO = 512 * 1024;
+
 const idleTimers = new WeakMap<TerminalSession, NodeJS.Timeout>();
 const monitorServers = new WeakMap<TerminalSession, net.Server>();
 const monitorClients = new WeakMap<TerminalSession, Set<net.Socket>>();
@@ -26,6 +34,118 @@ const monitorTokens = new WeakMap<TerminalSession, string>();
 export interface CommandResult {
   status: "completed" | "still-running" | "ended" | "tail";
   output: string;
+}
+
+const markerSeen = new WeakMap<TerminalSession, Set<string>>();
+const pendingMarkerWatches = new WeakMap<TerminalSession, Set<string>>();
+
+/**
+ * Register a completion marker. It is flagged as seen by appendOutput as soon
+ * as a chunk containing it arrives, so long commands whose marker scrolled
+ * out of the ring buffer are still detected the moment they are produced.
+ */
+function watchForMarker(session: TerminalSession, marker: string): void {
+  if (!pendingMarkerWatches.has(session)) {
+    pendingMarkerWatches.set(session, new Set());
+  }
+  pendingMarkerWatches.get(session)!.add(marker);
+  if (!markerSeen.has(session)) markerSeen.set(session, new Set());
+}
+
+function unwatchMarker(session: TerminalSession, marker: string): void {
+  markerSeen.get(session)?.delete(marker);
+  pendingMarkerWatches.get(session)?.delete(marker);
+}
+
+/**
+ * True when the marker appears as output rather than as the echoed command.
+ * The echo always sits on a line that also contains "echo"; real output is a
+ * bare marker line.
+ */
+function markerProduced(text: string, marker: string): boolean {
+  // Strip escape sequences first: the window-title OSC ("... - echo __MCP_DONE_x__")
+  // repeats the command text next to the marker's real output.
+  const plain = text
+    .replace(/\u001b\][^\u0007]*?(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b\[[0-?]*[ -\/]*[@-~]/g, "");
+  let index = plain.indexOf(marker);
+  while (index !== -1) {
+    const lineStart = plain.lastIndexOf("\n", index - 1) + 1;
+    const before = plain.slice(lineStart, index);
+    // The echoed command ends with "echo " (possibly "echo  " after cmd's
+    // space normalization); real output does not.
+    if (!/\becho\s+$/i.test(before)) return true;
+    index = plain.indexOf(marker, index + marker.length);
+  }
+  return false;
+}
+
+/** Text produced since an absolute offset (clipped to what the ring still holds). */
+function sliceOutput(session: TerminalSession, startPos: number): string {
+  const from = Math.max(startPos, session.baseOffset);
+  let remaining = from - session.baseOffset;
+  let out = "";
+  for (const chunk of session.chunks) {
+    if (remaining >= chunk.length) {
+      remaining -= chunk.length;
+      continue;
+    }
+    out += remaining > 0 ? chunk.slice(remaining) : chunk;
+    remaining = 0;
+  }
+  return out;
+}
+
+/** Drop the oldest chunks once the retained output exceeds the cap. */
+function trimChunks(session: TerminalSession): void {
+  let retained = session.totalLength - session.baseOffset;
+  while (retained > RAW_BUFFER_MAX && session.chunks.length > 0) {
+    const removed = session.chunks.shift()!;
+    session.baseOffset += removed.length;
+    retained -= removed.length;
+    if (retained <= TRIM_TO) break;
+  }
+}
+
+/** Append terminal output, updating the ring, the line index, and the monitor. */
+function appendOutput(session: TerminalSession, text: string): void {
+  session.chunks.push(text);
+  session.totalLength += text.length;
+  session.lastOutputAt = new Date();
+
+  const combined = session.lineBuffer + text;
+  const lines = combined.split(/\r?\n/);
+  session.lineBuffer = lines.pop() ?? "";
+  // push one by one: spreading a huge line array could overflow the stack.
+  for (const line of lines) session.output.push(line);
+
+  // A marker only counts once it appears as *output*, not as the echo of the
+  // command that produced it ("echo __MCP_DONE_x__" contains the marker too).
+  // Scan the whole retained window so a marker split across chunks is found.
+  const watching = pendingMarkerWatches.get(session);
+  if (watching && watching.size > 0 && text.includes("__MCP_DONE_")) {
+    const seen = markerSeen.get(session);
+    if (seen) {
+      const all = sliceOutput(session, 0);
+      for (const marker of watching) {
+        if (markerProduced(all, marker)) seen.add(marker);
+      }
+    }
+  }
+
+  trimChunks(session);
+
+  // Bound the line index to roughly what the byte ring holds.
+  const maxLines = Math.max(1, Math.ceil((RAW_BUFFER_MAX / 80) * 1.5));
+  if (session.output.length > maxLines) {
+    const drop = session.output.length - maxLines;
+    session.output.splice(0, drop);
+    session.outputBase += drop;
+  }
+
+  appendMonitor(session, text);
+  broadcastMonitor(session, text);
+  resetIdleTimer(session);
 }
 
 function sanitizeTitle(title: string, fallback: string): string {
@@ -179,7 +299,7 @@ function startMonitorServer(session: TerminalSession): {
           }
           authenticated = true;
           clients.add(socket);
-          sendMonitorMessage(socket, { type: "data", data: session.raw });
+          sendMonitorMessage(socket, { type: "data", data: sliceOutput(session, 0) });
           continue;
         }
         if (message.type === "input" && typeof message.data === "string") {
@@ -245,6 +365,34 @@ function stopMonitor(session: TerminalSession): void {
 }
 
 
+/** Kill a session's child process tree (dev servers, watchers) before the PTY. */
+function killTree(session: TerminalSession): Promise<void> {
+  return new Promise((resolve) => {
+    if (process.platform !== "win32") {
+      try {
+        session.pty.kill();
+      } catch {
+        // Already dead.
+      }
+      resolve();
+      return;
+    }
+    execFile(
+      "taskkill.exe",
+      ["/PID", String(session.pty.pid), "/T", "/F"],
+      { windowsHide: true },
+      () => {
+        try {
+          session.pty.kill();
+        } catch {
+          // PTY already exited; nothing left to do.
+        }
+        resolve();
+      }
+    );
+  });
+}
+
 function appendMonitor(session: TerminalSession, text: string): void {
   if (!session.monitorEnabled) return;
   try {
@@ -296,12 +444,17 @@ export function createSession(
     monitorDir: monitor.dir,
     monitorLogPath: monitor.log,
     monitorEnabled: true,
+    chunks: [],
+    baseOffset: 0,
+    totalLength: 0,
+    lineBuffer: "",
     output: [],
-    raw: "",
+    outputBase: 0,
     createdAt: new Date(),
     lastOutputAt: new Date(),
     lastInputAt: new Date(),
     exited: false,
+    waiting: 0,
   };
   const monitorConnection = startMonitorServer(session);
   monitorTokens.set(session, monitorConnection.token);
@@ -312,13 +465,7 @@ export function createSession(
     monitor.launcher
   );
   const handleOutput = (data: string) => {
-    const text = data;
-    session.raw += text;
-    session.output = session.raw.split(/\r?\n/);
-    session.lastOutputAt = new Date();
-    appendMonitor(session, text);
-    broadcastMonitor(session, text);
-    resetIdleTimer(session);
+    appendOutput(session, data);
   };
   proc.onData(handleOutput);
   proc.onExit(() => {
@@ -351,11 +498,21 @@ export function markSessionInput(
 function resetIdleTimer(session: TerminalSession): void {
   const old = idleTimers.get(session);
   if (old) clearTimeout(old);
+  // Start the timer at full GRACE so new sessions survive the startup window.
+  // As the session ages, the timer shortens until it settles at KILL_MS.
+  const age = Date.now() - session.createdAt.getTime();
+  const delay = Math.min(IDLE_GRACE_MS, Math.max(IDLE_KILL_MS, IDLE_GRACE_MS - age));
   const t = setTimeout(() => {
+    // A command is blocked waiting on this session: it may be quiet while it
+    // works (linking, downloading), so never reap it mid-command.
+    if (session.waiting > 0) {
+      resetIdleTimer(session);
+      return;
+    }
     activeSessions.delete(session.id);
     stopMonitor(session);
-    if (!session.exited) session.pty.kill();
-  }, IDLE_KILL_MS);
+    if (!session.exited) void killTree(session);
+  }, delay);
   t.unref();
   idleTimers.set(session, t);
 }
@@ -369,7 +526,7 @@ export async function stopSession(sessionId: string): Promise<void> {
   if (t) clearTimeout(t);
   idleTimers.delete(session);
   stopMonitor(session);
-  if (!session.exited) session.pty.kill();
+  if (!session.exited) await killTree(session);
 }
 
 export function getSession(sessionId: string): TerminalSession | undefined {
@@ -386,7 +543,7 @@ export async function waitForSessionReady(
 ): Promise<void> {
   const startedAt = Date.now();
   while (isSessionAlive(session) && Date.now() - startedAt < waitMs) {
-    if (session.raw.length > 0) return;
+    if (session.totalLength > 0) return;
     await sleep(POLL_MS);
   }
 }
@@ -417,20 +574,34 @@ export async function sendCommandAndWait(
 ): Promise<CommandResult> {
   const waitMs = options.waitMs ?? 30000;
   const quietMs = options.quietMs ?? DEFAULT_QUIET_MS;
-  const startPos = session.raw.length;
+  const startPos = session.totalLength;
   const trimmed = command.trim();
 
   if (trimmed !== "") {
     const marker = markerLine();
+    watchForMarker(session, marker);
     // One write = one "paste": the command (even multi-line) followed by the
     // marker line. The shell executes each line sequentially.
     writePtyLines(session, `${command}\necho ${marker}`);
     markSessionInput(session, command);
-    const sentLines = [
-      ...command.split("\n").map((l) => l.trim()).filter((l) => l !== ""),
-      marker,
-    ];
-    return waitForOutput(session, startPos, marker, sentLines, waitMs, quietMs);
+    const sentLines = command
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l !== "");
+    session.waiting++;
+    try {
+      return await waitForOutput(
+        session,
+        startPos,
+        marker,
+        sentLines,
+        waitMs,
+        quietMs
+      );
+    } finally {
+      session.waiting--;
+      unwatchMarker(session, marker);
+    }
   }
 
   // Empty command = "tail" mode: block for new output without sending anything.
@@ -444,14 +615,14 @@ export async function tailOutput(
 ): Promise<CommandResult> {
   const waitMs = options.waitMs ?? 30000;
   const quietMs = options.quietMs ?? DEFAULT_QUIET_MS;
-  const startPos = session.raw.length;
+  const startPos = session.totalLength;
   const startedAt = Date.now();
   let lastSeen = 0;
   let lastActivity = Date.now();
   let status: CommandResult["status"] = "tail";
   // eslint-disable-next-line no-constant-condition
   while (true) {
-    const n = session.raw.length - startPos;
+    const n = session.totalLength - startPos;
     if (n > lastSeen) {
       lastSeen = n;
       lastActivity = Date.now();
@@ -464,7 +635,7 @@ export async function tailOutput(
     if (Date.now() - startedAt > waitMs) break;
     await sleep(POLL_MS);
   }
-  const raw = session.raw.slice(startPos);
+  const raw = sliceOutput(session, startPos);
   return {
     status,
     output: cleanDelta(raw, options.sentLines ?? [], session.shell),
@@ -484,8 +655,9 @@ async function waitForOutput(
   let lastActivity = Date.now();
   // eslint-disable-next-line no-constant-condition
   while (true) {
-    const newText = session.raw.slice(startPos);
-    if (newText.includes(marker)) {
+    const seen = markerSeen.get(session)?.has(marker) === true;
+    const newText = sliceOutput(session, startPos);
+    if (seen) {
       return {
         status: "completed",
         output: cleanDelta(newText, sentLines, session.shell),
@@ -494,7 +666,7 @@ async function waitForOutput(
     if (!isSessionAlive(session)) {
       return { status: "ended", output: cleanDelta(newText, sentLines, session.shell) };
     }
-    const n = newText.length;
+    const n = session.totalLength - startPos;
     if (n > lastSeen) {
       lastSeen = n;
       lastActivity = Date.now();
@@ -512,11 +684,12 @@ async function waitForOutput(
 }
 
 /**
- * Strip terminal chrome from a raw output delta: the shell prompt, the echoed
- * copy of the lines we just typed, the completion marker echo, and the cmd.exe
- * banner. We know exactly what we sent, so echoes are dropped by content.
+ * Strip terminal chrome from a raw output delta: the shell prompt, the cmd.exe
+ * banner, and the echo of what we just typed. Echoes are dropped positionally —
+ * only the leading run of lines that matches the sent commands is removed — so
+ * real output that happens to repeat the command text is preserved.
  */
-function cleanDelta(text: string, sentLines: string[], shell: string): string {
+export function cleanDelta(text: string, sentLines: string[], shell: string): string {
   const promptPrefix = [/^PS [^>]*> ?/, /^[A-Za-z]:\\[^>]*> ?/];
   const purePrompt = [/^PS [^>]*>\s*$/, /^[A-Za-z]:\\[^>]*>\s*$/];
   const preamble = preambleFor(shell);
@@ -527,7 +700,9 @@ function cleanDelta(text: string, sentLines: string[], shell: string): string {
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "\n")
     .replace(/([A-Za-z]:\\[^>\n]*>)/g, "\n$1\n");
-  const out: string[] = [];
+
+  // Row of echo candidates, stripped of prompt and marker chrome.
+  const cleaned: string[] = [];
   for (const line of normalized.split("\n")) {
     const trimmed = line.trim();
     if (trimmed === "" || purePrompt.some((re) => re.test(trimmed))) continue;
@@ -535,14 +710,28 @@ function cleanDelta(text: string, sentLines: string[], shell: string): string {
     if (/^\(c\) Microsoft Corporation/.test(trimmed)) continue;
     let body = trimmed;
     for (const re of promptPrefix) body = body.replace(re, "");
-    for (const sentLine of sentLines) {
-      body = body.split(sentLine).join("");
+    if (preamble !== "" && body.trim() === preamble) continue;
+    cleaned.push(body.trim());
+  }
+
+  // Drop marker chrome first: both the echoed command ("echo __MCP_DONE_x__")
+  // and the bare marker line it prints.
+  const withoutMarker = cleaned.filter((line) => !line.includes("__MCP_DONE_"));
+
+  // Then drop the echoed copy of each sent line, in order. cmd echoes a line
+  // just before running it, so output of earlier lines can sit between two
+  // echoes — keep advancing instead of stopping at the first real output.
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+  const sentNorm = sentLines.map(norm);
+  let sentIndex = 0;
+  const out: string[] = [];
+  for (const line of withoutMarker) {
+    if (line === "") continue;
+    if (sentIndex < sentNorm.length && norm(line) === sentNorm[sentIndex]) {
+      sentIndex++;
+      continue;
     }
-    body = body.replace(/__MCP_DONE_[a-f0-9]+__/g, "");
-    body = body.replace(/^echo\s*$/i, "");
-    if (preamble !== "" && body === preamble) continue;
-    if (body.trim() === "") continue;
-    out.push(body.trim());
+    out.push(line);
   }
   return out.join("\n").trimEnd();
 }

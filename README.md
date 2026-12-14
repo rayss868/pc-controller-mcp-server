@@ -540,7 +540,18 @@ MIT License - see LICENSE file for details
 
 ## 🗺️ Roadmap
 
-### Version 2.7 (Current)
+### Version 2.8 (Current)
+- [x] Bounded output buffer: chatty sessions no longer leak memory (1 MB ring, incremental line index)
+- [x] `execute_code` pipes code through stdin, so quotes, `&`, and `|` in snippets are safe
+- [x] UTF-8 output for one-shot commands: cmd via `cmd.exe /u` with smart decoding, Python via `PYTHONIOENCODING`
+- [x] `terminal_stop` kills the whole process tree (`taskkill /T /F`)
+- [x] Idle auto-kill never reaps a session while a command is still running
+- [x] Output cleaning drops only the leading echo, no longer swallowing real output
+- [x] `terminal_open` is serialized per session id (no leaked duplicate PTYs)
+- [x] `read_process_output` pagination reports exact totals and includes the partial tail line
+- [x] `recentToolCalls` capped at 200 entries
+
+### Version 2.7
 - [x] 41 tools with detailed MCP descriptions
 - [x] Persistent streaming terminals with independent session IDs
 - [x] Windows ConPTY support for interactive CLI applications

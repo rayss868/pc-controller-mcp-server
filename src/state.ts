@@ -10,13 +10,21 @@ export interface TerminalSession {
   monitorLogPath: string;
   monitorPid?: number;
   monitorEnabled: boolean;
-  output: string[]; // all output as lines (stdout+stderr merged), for paginated reads
-  raw: string; // full raw output text, for streaming deltas
+  chunks: string[]; // bounded ring of output text (stdout+stderr merged)
+  baseOffset: number; // absolute offset of the first retained character
+  totalLength: number; // total characters ever produced
+  lineBuffer: string; // trailing incomplete line, carried across chunks
+  output: string[]; // retained complete lines, for paginated reads
+  outputBase: number; // line number of output[0] in the full stream
   createdAt: Date;
   lastOutputAt: Date;
   lastInputAt: Date;
   exited: boolean;
+  // Commands currently blocked waiting for this session's output.
+  waiting: number;
 }
+
+export const RECENT_CALLS_MAX = 200;
 export const activeSessions = new Map<string, TerminalSession>();
 export let sessionCounter = 0;
 export function incrementSessionCounter() {
@@ -56,6 +64,9 @@ export function recordToolCall(
     success,
     duration,
   });
+  if (recentToolCalls.length > RECENT_CALLS_MAX) {
+    recentToolCalls.splice(0, recentToolCalls.length - RECENT_CALLS_MAX);
+  }
 }
 export const config = {
   blockedCommands: [

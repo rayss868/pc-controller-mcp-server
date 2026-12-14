@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import * as os from "os";
-import { activeSessions } from "../state.js";
+import { activeSessions, TerminalSession } from "../state.js";
 import {
   createSession,
   isSessionAlive,
@@ -10,6 +10,35 @@ import {
   stopSession,
   waitForSessionReady,
 } from "../terminal.js";
+
+// Serializes terminal_open calls so concurrent opens with the same id cannot
+// each create a PTY (one would leak, alive but untracked).
+const openLocks = new Map<string, Promise<{ session: TerminalSession; alreadyOpen: boolean }>>();
+
+async function openSession(
+  session_id: string,
+  shell: string,
+  cwd: string | undefined,
+  title: string | undefined
+): Promise<{ session: TerminalSession; alreadyOpen: boolean }> {
+  const existing = openLocks.get(session_id);
+  if (existing) return existing;
+  const task = (async () => {
+    const current = activeSessions.get(session_id);
+    if (current && isSessionAlive(current)) {
+      return { session: current, alreadyOpen: true };
+    }
+    const session = createSession(shell, cwd || os.homedir(), session_id, title);
+    await waitForSessionReady(session);
+    return { session, alreadyOpen: false };
+  })();
+  openLocks.set(session_id, task);
+  try {
+    return await task;
+  } finally {
+    if (openLocks.get(session_id) === task) openLocks.delete(session_id);
+  }
+}
 
 export function registerSessionsTools(server: McpServer) {
   //  TOOL 29: List Active Terminal Sessions
@@ -93,24 +122,14 @@ export function registerSessionsTools(server: McpServer) {
         ),
     },
     async ({ session_id, shell = "cmd", cwd, title }) => {
-      const existing = activeSessions.get(session_id);
-      if (existing && isSessionAlive(existing)) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Session ${session_id} is already open (shell=${existing.shell}, title=${existing.title}, cwd=${existing.cwd}). Send commands with run_command(session_id="${session_id}").`,
-            },
-          ],
-        };
-      }
-      const session = createSession(shell, cwd || os.homedir(), session_id, title);
-      await waitForSessionReady(session);
+      const ready = await openSession(session_id, shell, cwd, title);
       return {
         content: [
           {
             type: "text" as const,
-            text: `Session ${session.id} OPENED: shell=${session.shell}, title=${session.title}, cwd=${session.cwd}. Ready — send commands with run_command(command=..., session_id="${session.id}").`,
+            text: ready.alreadyOpen
+              ? `Session ${ready.session.id} is already open (shell=${ready.session.shell}, title=${ready.session.title}, cwd=${ready.session.cwd}). Send commands with run_command(session_id="${ready.session.id}").`
+              : `Session ${ready.session.id} OPENED: shell=${ready.session.shell}, title=${ready.session.title}, cwd=${ready.session.cwd}. Ready — send commands with run_command(command=..., session_id="${ready.session.id}").`,
           },
         ],
       };
@@ -161,15 +180,30 @@ export function registerSessionsTools(server: McpServer) {
           isError: true,
         };
       }
-      const start = offset || 0;
+      // offset is a line number in the full stream; translate it into the
+      // retained window (older lines may have been dropped from memory).
+      const requested = offset || 0;
       const len = length || 100;
-      const lines = session.output.slice(start, start + len);
-      const total = session.output.length;
+      const start = Math.max(0, requested - session.outputBase);
+      // Include the trailing partial line so a live process' latest output
+      // is visible before it prints a newline.
+      const allLines =
+        session.lineBuffer !== ""
+          ? [...session.output, session.lineBuffer]
+          : session.output;
+      const lines = allLines.slice(start, start + len);
+      const total = session.outputBase + allLines.length;
+      const firstShown = session.outputBase + start;
+      const lastShown = Math.min(firstShown + lines.length, total);
+      const windowNote =
+        session.outputBase > 0
+          ? ` (lines before ${session.outputBase} were dropped)`
+          : "";
       return {
         content: [
           {
             type: "text" as const,
-            text: `Lines ${start}-${Math.min(start + len, total)} of ${total}:\n\n${lines.join("\n")}`,
+            text: `Lines ${firstShown}-${lastShown} of ${total}${windowNote}:\n\n${lines.join("\n")}`,
           },
         ],
       };
@@ -244,10 +278,16 @@ export function registerSessionsTools(server: McpServer) {
           ],
         };
       }
-      const result = await tailOutput(session, {
-        waitMs: wait_ms,
-        sentLines: [input],
-      });
+      session.waiting++;
+      let result;
+      try {
+        result = await tailOutput(session, {
+          waitMs: wait_ms,
+          sentLines: [input],
+        });
+      } finally {
+        session.waiting--;
+      }
       return {
         content: [
           {

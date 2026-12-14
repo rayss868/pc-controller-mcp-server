@@ -2,8 +2,107 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { spawn } from "child_process";
 import * as os from "os";
-import { execAsync, buildShellCommand, isCommandBlocked } from "../helpers.js";
+import {
+  decodeProcessOutput,
+  runPowerShell,
+  buildShellCommand,
+  isCommandBlocked,
+} from "../helpers.js";
 import { getSession, sendCommandAndWait } from "../terminal.js";
+
+/** Run a command through cmd.exe /u (UTF-16 output), preserving raw arguments. */
+function runCmdRaw(
+  command: string,
+  cwd: string,
+  timeoutMs: number
+): Promise<{ stdoutBuf: Buffer; stderrBuf: Buffer; code: number | null }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("cmd.exe", ["/d", "/q", "/u", "/c", `"${command}"`], {
+      cwd,
+      windowsVerbatimArguments: true,
+      windowsHide: true,
+    });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(
+        Object.assign(new Error(`Command timed out after ${timeoutMs}ms`), {
+          stdout: Buffer.concat(out),
+          stderr: Buffer.concat(err),
+        })
+      );
+    }, timeoutMs);
+    child.stdout.on("data", (d: Buffer) => out.push(d));
+    child.stderr.on("data", (d: Buffer) => err.push(d));
+    child.on("error", (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ stdoutBuf: Buffer.concat(out), stderrBuf: Buffer.concat(err), code });
+    });
+  });
+}
+
+/** Run a program with a script piped on stdin; resolves with a plain error on failure. */
+function runWithStdin(
+  file: string,
+  args: string[],
+  input: string,
+  timeoutMs: number,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env,
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(Object.assign(new Error("Execution timed out"), { stdout, stderr }));
+    }, timeoutMs);
+    child.stdout.on("data", (d) => (stdout += d.toString()));
+    child.stderr.on("data", (d) => (stderr += d.toString()));
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(Object.assign(err, { stdout, stderr }));
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        reject(
+          Object.assign(new Error(`Process exited with code ${code}`), {
+            stdout,
+            stderr,
+          })
+        );
+      }
+    });
+    child.stdin.write(input);
+    child.stdin.end();
+  });
+}
 
 export function registerShellTools(server: McpServer) {
   //  TOOL 1: Execute Shell Command
@@ -141,24 +240,45 @@ export function registerShellTools(server: McpServer) {
         }
       }
       try {
-        // cmd is the default host (raw command); everything else is wrapped and
-        // executed through the PowerShell host, which can invoke bash/wsl/cmd.
-        const isCmdHost = shell === "cmd";
-        const result = await execAsync(
-          isCmdHost ? command : buildShellCommand(command, shell),
-          {
-            cwd: cwd || os.homedir(),
-            timeout: timeout || 30000,
-            shell: isCmdHost ? "cmd.exe" : "powershell.exe",
-            maxBuffer: 1024 * 1024 * 10, // 10MB
+        const runCwd = cwd || os.homedir();
+        const runTimeout = timeout || 30000;
+        let stdout: string;
+        let stderr: string;
+        if (shell === "cmd") {
+          // cmd.exe /u emits UTF-16LE so non-ASCII text survives; verbatim
+          // arguments keep the command intact (no cmd-level re-quoting).
+          const { stdoutBuf, stderrBuf, code } = await runCmdRaw(command, runCwd, runTimeout);
+          stdout = decodeProcessOutput(stdoutBuf);
+          stderr = decodeProcessOutput(stderrBuf);
+          if (code !== 0) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `ERROR: command exited with code ${code}\n\nSTDOUT:\n${stdout}\n\nSTDERR:\n${stderr || "(empty)"}`,
+                },
+              ],
+              isError: true,
+            };
           }
-        );
-  
+        } else if (shell === "powershell") {
+          const result = await runPowerShell(command, { cwd: runCwd, timeout: runTimeout });
+          stdout = result.stdout;
+          stderr = result.stderr;
+        } else {
+          const result = await runPowerShell(buildShellCommand(command, shell), {
+            cwd: runCwd,
+            timeout: runTimeout,
+          });
+          stdout = result.stdout;
+          stderr = result.stderr;
+        }
+
         return {
           content: [
             {
               type: "text" as const,
-              text: `STDOUT:\n${result.stdout}\n\nSTDERR:\n${result.stderr || "(empty)"}`,
+              text: `STDOUT:\n${stdout}\n\nSTDERR:\n${stderr || "(empty)"}`,
             },
           ],
         };
@@ -167,7 +287,7 @@ export function registerShellTools(server: McpServer) {
           content: [
             {
               type: "text" as const,
-              text: `ERROR: ${error.message}\n\nSTDOUT:\n${error.stdout || ""}\n\nSTDERR:\n${error.stderr || ""}`,
+              text: `ERROR: ${error.message}\n\nSTDOUT:\n${error.stdout ? decodeProcessOutput(Buffer.from(error.stdout)) : ""}\n\nSTDERR:\n${error.stderr ? decodeProcessOutput(Buffer.from(error.stderr)) : ""}`,
             },
           ],
           isError: true,
@@ -289,17 +409,25 @@ export function registerShellTools(server: McpServer) {
         ),
     },
     async ({ language, code }) => {
-      const cmds: Record<string, string> = {
-        python: `python -c "${code.replace(/"/g, '\\"')}"`,
-        node: `node -e "${code.replace(/"/g, '\\"')}"`,
-        r: `Rscript -e "${code.replace(/"/g, '\\"')}"`,
+      // Code is piped through stdin instead of being escaped into -c/-e:
+      // nothing in the snippet can be reinterpreted by cmd.exe or PowerShell.
+      const runners: Record<string, [string, string[]]> = {
+        python: ["python", ["-"]],
+        node: ["node", ["-"]],
+        r: ["Rscript", ["-"]],
       };
+      const [file, args] = runners[language];
+      // Python defaults to the console code page (cp1252) for stdout; force
+      // UTF-8 so printing non-ASCII text doesn't raise UnicodeEncodeError.
+      const env =
+        language === "python"
+          ? { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" }
+          : process.env;
       try {
-        const { stdout, stderr } = await execAsync(cmds[language], {
-          timeout: 60000,
-          maxBuffer: 1024 * 1024 * 10,
-        });
-        const output = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
+        const result = await runWithStdin(file, args, code, 60000, env);
+        const output = [result.stdout.trim(), result.stderr.trim()]
+          .filter(Boolean)
+          .join("\n");
         return {
           content: [
             {
@@ -310,7 +438,12 @@ export function registerShellTools(server: McpServer) {
         };
       } catch (error: any) {
         return {
-          content: [{ type: "text" as const, text: `ERROR: ${error.message}` }],
+          content: [
+            {
+              type: "text" as const,
+              text: `ERROR: ${error.message}\n\nSTDOUT:\n${error.stdout || ""}\n\nSTDERR:\n${error.stderr || ""}`,
+            },
+          ],
           isError: true,
         };
       }
